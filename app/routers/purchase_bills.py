@@ -1,191 +1,146 @@
 from decimal import Decimal
-from typing import List, Optional
-
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.deps import get_current_company
 from app.models.company import Company
-from app.models.product import Product
 from app.models.party import Party
+from app.models.product import Product
+from app.models.stock_movement import StockMovement
 from app.models.purchase_bill import PurchaseBill, PurchaseBillItem, PurchaseReturn, PurchaseReturnItem
-from app.schemas.purchase_bill import (
-    PurchaseBillCreate, PurchaseBillOut, PurchaseReturnCreate, PurchaseReturnOut,
-)
-from app.services.gst import compute_line_item, sum_bill_totals
-from app.services.numbering import next_purchase_bill_no
-from app.services.stock import apply_stock_movement
-from app.services.ledger import apply_party_balance_delta
+from app.schemas.purchase_bill import PurchaseBillCreate, PurchaseBillOut, PurchaseReturnCreate, PurchaseReturnOut
 
-router = APIRouter(prefix="/purchase-bills", tags=["Purchase Bills"])
+router = APIRouter(prefix="/purchase-bills", tags=["Purchase Bills (SCR-005 & SCR-005A)"])
 
 
-@router.get("", response_model=List[PurchaseBillOut])
-def list_purchase_bills(
-    date_from: Optional[str] = None,
-    date_to: Optional[str] = None,
-    party_id: Optional[int] = None,
-    db: Session = Depends(get_db),
-    company: Company = Depends(get_current_company),
-):
-    query = (
-        db.query(PurchaseBill)
-        .options(joinedload(PurchaseBill.items))
-        .filter(PurchaseBill.company_id == company.id, PurchaseBill.status != "cancelled")
-    )
-    if date_from:
-        query = query.filter(PurchaseBill.bill_date >= date_from)
-    if date_to:
-        query = query.filter(PurchaseBill.bill_date <= date_to)
-    if party_id:
-        query = query.filter(PurchaseBill.party_id == party_id)
-    return query.order_by(PurchaseBill.bill_date.desc(), PurchaseBill.id.desc()).all()
+def _split_gst(taxable: Decimal, gst_rate: Decimal, company_state: str | None, party_state: str):
+    intra = bool(company_state and company_state.lower() in party_state.lower())
+    if intra:
+        half = (taxable * gst_rate / Decimal("200")).quantize(Decimal("0.01"))
+        return half, half, Decimal("0.00"), (half * 2)
+    igst = (taxable * gst_rate / Decimal("100")).quantize(Decimal("0.01"))
+    return Decimal("0.00"), Decimal("0.00"), igst, igst
 
 
-@router.get("/{bill_id}", response_model=PurchaseBillOut)
-def get_purchase_bill(bill_id: int, db: Session = Depends(get_db), company: Company = Depends(get_current_company)):
-    bill = (
-        db.query(PurchaseBill)
-        .options(joinedload(PurchaseBill.items))
-        .filter(PurchaseBill.id == bill_id, PurchaseBill.company_id == company.id)
-        .first()
-    )
+@router.get("", response_model=list[PurchaseBillOut])
+def list_purchase_bills(db: Session = Depends(get_db), company: Company = Depends(get_current_company)):
+    return db.execute(
+        select(PurchaseBill).where(PurchaseBill.company_id == company.id).order_by(PurchaseBill.bill_date.desc())
+    ).scalars().all()
+
+
+@router.get("/lookup/{bill_no}", response_model=PurchaseBillOut)
+def lookup_purchase_bill(bill_no: str, db: Session = Depends(get_db), company: Company = Depends(get_current_company)):
+    """Used by SCR-005A Purchase Return to auto-fill original bill details."""
+    bill = db.execute(
+        select(PurchaseBill).where(PurchaseBill.company_id == company.id, PurchaseBill.bill_no == bill_no)
+    ).scalar_one_or_none()
     if not bill:
-        raise HTTPException(status_code=404, detail="बिल नहीं मिला।")
+        raise HTTPException(404, "मूल बिल नहीं मिला।")
     return bill
 
 
 @router.post("", response_model=PurchaseBillOut, status_code=201)
-def create_purchase_bill(
-    payload: PurchaseBillCreate, db: Session = Depends(get_db), company: Company = Depends(get_current_company)
-):
-    if not payload.items:
-        raise HTTPException(status_code=400, detail="कृपया कम से कम एक आइटम जोड़ें।")
+def create_purchase_bill(payload: PurchaseBillCreate, db: Session = Depends(get_db), company: Company = Depends(get_current_company)):
+    taxable_total = Decimal("0.00")
+    bill_items = []
+    for it in payload.items:
+        line_taxable = (it.qty * it.rate).quantize(Decimal("0.01"))
+        taxable_total += line_taxable
+        bill_items.append(PurchaseBillItem(
+            product_id=it.product_id, name=it.name, hsn=it.hsn,
+            qty=it.qty, unit=it.unit, rate=it.rate, taxable_value=line_taxable,
+        ))
 
-    party = None
-    if payload.party_id:
-        party = db.query(Party).filter(Party.id == payload.party_id, Party.company_id == company.id).first()
-        if not party:
-            raise HTTPException(status_code=404, detail="सप्लायर नहीं मिला।")
-
-    interstate = bool(payload.state and company.state and payload.state != company.state)
-
-    computed_items = []
-    for item in payload.items:
-        calc = compute_line_item(item.qty, item.rate, item.discount_pct, item.gst_pct, interstate=interstate)
-        computed_items.append((item, calc))
-
-    totals = sum_bill_totals([c for _, c in computed_items])
-    bill_totals = {
-        "taxable_value": totals["taxable_value"],
-        "total_cgst": totals["cgst"],
-        "total_sgst": totals["sgst"],
-        "total_igst": totals["igst"],
-        "total_cess": totals["cess"],
-        "grand_total": totals["amount"],
-    }
-    bill_no = payload.bill_no or next_purchase_bill_no(db, company.id, company.purchase_bill_prefix)
+    cgst, sgst, igst, total_tax = _split_gst(taxable_total, payload.gst_rate, company.state, payload.supplier_state)
+    grand_total = taxable_total + total_tax
 
     bill = PurchaseBill(
         company_id=company.id,
-        bill_no=bill_no,
-        bill_date=payload.bill_date,
-        bill_type=payload.bill_type,
-        is_retail_b2c=payload.is_retail_b2c,
-        party_id=payload.party_id,
-        supplier_name=payload.supplier_name,
-        supplier_mobile=payload.supplier_mobile,
-        supplier_gstin=payload.supplier_gstin,
-        state=payload.state,
-        transport_name=payload.transport_name,
-        eway_bill_no=payload.eway_bill_no,
-        vehicle_no=payload.vehicle_no,
-        payment_mode=payload.payment_mode,
-        payment_terms=payload.payment_terms,
-        remarks=payload.remarks,
-        attachment_url=payload.attachment_url,
-        status=payload.status,
-        **bill_totals,
+        **payload.model_dump(exclude={"items"}),
+        taxable_amount=taxable_total, cgst=cgst, sgst=sgst, igst=igst,
+        total_tax=total_tax, total_amount=grand_total, due_amount=grand_total,
+        items=bill_items,
     )
     db.add(bill)
     db.flush()
 
-    for item, calc in computed_items:
-        db.add(PurchaseBillItem(bill_id=bill.id, **item.model_dump(), **calc))
-
-        # Stock comes IN on a finalized purchase bill; also refreshes purchase_rate for the product.
-        if payload.status == "saved" and item.product_id:
-            product = db.query(Product).filter(Product.id == item.product_id, Product.company_id == company.id).first()
-            if product:
-                apply_stock_movement(
-                    db, company_id=company.id, product=product, movement_type="purchase",
-                    qty_delta=item.qty, ref_type="purchase_bill", ref_id=bill.id,
-                    note=f"खरीद बिल {bill_no}",
-                )
-                product.purchase_rate = item.rate
-
-    # Supplier's outstanding (देय) increases by the bill amount
-    if payload.status == "saved" and party:
-        apply_party_balance_delta(db, party, totals["amount"])
+    if not payload.is_draft:
+        # Increase stock + post StockMovement
+        for it in bill_items:
+            if it.product_id:
+                prod = db.get(Product, it.product_id)
+                if prod and prod.company_id == company.id:
+                    prod.stock += it.qty
+                    db.add(StockMovement(
+                        company_id=company.id, product_id=prod.id,
+                        movement_date=payload.bill_date, movement_type="purchase",
+                        quantity=it.qty, reference_no=payload.bill_no,
+                    ))
+        # Increase supplier payable balance
+        if payload.party_id:
+            party = db.get(Party, payload.party_id)
+            if party and party.company_id == company.id:
+                party.balance += grand_total
 
     db.commit()
     db.refresh(bill)
-    return get_purchase_bill(bill.id, db, company)
+    return bill
 
 
 @router.post("/returns", response_model=PurchaseReturnOut, status_code=201)
-def create_purchase_return(
-    payload: PurchaseReturnCreate, db: Session = Depends(get_db), company: Company = Depends(get_current_company)
-):
-    """Purchase Return / Debit Note: removes stock again and reduces supplier outstanding."""
-    if not payload.items:
-        raise HTTPException(status_code=400, detail="कृपया कम से कम एक उत्पाद जोड़ें।")
+def create_purchase_return(payload: PurchaseReturnCreate, db: Session = Depends(get_db), company: Company = Depends(get_current_company)):
+    orig = db.execute(
+        select(PurchaseBill).where(PurchaseBill.company_id == company.id, PurchaseBill.bill_no == payload.original_bill_no)
+    ).scalar_one_or_none()
 
-    original_bill = None
-    if payload.original_bill_id:
-        original_bill = (
-            db.query(PurchaseBill)
-            .filter(PurchaseBill.id == payload.original_bill_id, PurchaseBill.company_id == company.id)
-            .first()
-        )
-        if not original_bill:
-            raise HTTPException(status_code=404, detail="मूल बिल नहीं मिला।")
+    taxable_total = Decimal("0.00")
+    ret_items = []
+    for it in payload.items:
+        disc_mult = (Decimal("100") - it.discount_pct) / Decimal("100")
+        line_taxable = (it.qty * it.rate * disc_mult).quantize(Decimal("0.01"))
+        taxable_total += line_taxable
+        ret_items.append(PurchaseReturnItem(
+            product_id=it.product_id, name=it.name, hsn=it.hsn,
+            qty=it.qty, unit=it.unit, rate=it.rate,
+            discount_pct=it.discount_pct, taxable_value=line_taxable,
+        ))
 
-    total_qty = sum(i.qty for i in payload.items)
-    total_amount = sum(i.qty * i.rate for i in payload.items)
+    state_ref = orig.supplier_state if orig else (company.state or "")
+    cgst, sgst, igst, total_tax = _split_gst(taxable_total, payload.gst_rate, company.state, state_ref)
+    grand_total = taxable_total + total_tax
 
-    pr = PurchaseReturn(
+    ret = PurchaseReturn(
         company_id=company.id,
-        original_bill_id=payload.original_bill_id,
-        original_bill_no=payload.original_bill_no or (original_bill.bill_no if original_bill else None),
-        debit_note_no=payload.debit_note_no,
-        return_date=payload.return_date,
-        reason=payload.reason,
-        remarks=payload.remarks,
-        attachment_url=payload.attachment_url,
-        total_qty=total_qty,
-        total_amount=total_amount,
+        original_bill_id=orig.id if orig else None,
+        party_id=orig.party_id if orig else None,
+        **payload.model_dump(exclude={"items"}),
+        taxable_amount=taxable_total, cgst=cgst, sgst=sgst, igst=igst,
+        total_tax=total_tax, total_amount=grand_total,
+        items=ret_items,
     )
-    db.add(pr)
+    db.add(ret)
     db.flush()
 
-    for item in payload.items:
-        amount = item.qty * item.rate
-        db.add(PurchaseReturnItem(purchase_return_id=pr.id, **item.model_dump(), amount=amount))
-        if item.product_id:
-            product = db.query(Product).filter(Product.id == item.product_id, Product.company_id == company.id).first()
-            if product:
-                apply_stock_movement(
-                    db, company_id=company.id, product=product, movement_type="purchase_return",
-                    qty_delta=-item.qty, ref_type="purchase_return", ref_id=pr.id, note="खरीद वापसी",
-                )
-
-    if original_bill and original_bill.party_id:
-        party = db.get(Party, original_bill.party_id)
-        if party:
-            apply_party_balance_delta(db, party, -Decimal(total_amount))
+    if not payload.is_draft:
+        # Reverse stock (-qty) and reduce supplier payable
+        for it in ret_items:
+            if it.product_id:
+                prod = db.get(Product, it.product_id)
+                if prod and prod.company_id == company.id:
+                    prod.stock = max(Decimal("0.00"), prod.stock - it.qty)
+                    db.add(StockMovement(
+                        company_id=company.id, product_id=prod.id,
+                        movement_date=payload.return_date, movement_type="purchase_return",
+                        quantity=-it.qty, reference_no=payload.debit_note_no,
+                    ))
+        if orig and orig.party_id:
+            party = db.get(Party, orig.party_id)
+            if party and party.company_id == company.id:
+                party.balance = max(Decimal("0.00"), party.balance - grand_total)
 
     db.commit()
-    db.refresh(pr)
-    return pr
+    db.refresh(ret)
+    return ret

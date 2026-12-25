@@ -1,5 +1,6 @@
 import time
 import logging
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -9,14 +10,24 @@ from fastapi.exceptions import RequestValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import settings
+from app.core.database import init_db
 from app.routers import (
     auth, company, accounts, products, parties,
     sales_bills, purchase_bills, expenses, receipts, payments,
-    transfers, stock, dashboard, reports, uploads,
+    transfers, stock, dashboard, reports, uploads, support,
 )
+from fastapi.encoders import jsonable_encoder
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("udyog_sarthi")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Automatically creates PostgreSQL DB & tables on first run
+    init_db()
+    yield
+
 
 app = FastAPI(
     title="Udyog Sarthi API",
@@ -25,9 +36,9 @@ app = FastAPI(
     docs_url="/api/docs",
     redoc_url="/api/redoc",
     openapi_url="/api/openapi.json",
+    lifespan=lifespan,
 )
 
-# GZip speeds up large report/table payloads on slow mobile connections.
 app.add_middleware(GZipMiddleware, minimum_size=500)
 
 app.add_middleware(
@@ -51,9 +62,11 @@ async def add_process_time_header(request: Request, call_next):
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
     return JSONResponse(
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-        content={"detail": "कृपया भरे गए फ़ील्ड जाँचें।", "errors": exc.errors()},
+        content={
+            "detail": "कृपया भरे गए फ़ील्ड जाँचें।",
+            "errors": jsonable_encoder(exc.errors()),
+        },
     )
-
 
 @app.exception_handler(SQLAlchemyError)
 async def db_exception_handler(request: Request, exc: SQLAlchemyError):
@@ -85,3 +98,4 @@ app.include_router(stock.router, prefix=API_PREFIX)
 app.include_router(dashboard.router, prefix=API_PREFIX)
 app.include_router(reports.router, prefix=API_PREFIX)
 app.include_router(uploads.router, prefix=API_PREFIX)
+app.include_router(support.router, prefix=API_PREFIX)

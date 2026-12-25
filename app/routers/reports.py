@@ -1,9 +1,8 @@
-from datetime import date, timedelta
+from datetime import date
 from decimal import Decimal
 from typing import Optional
-
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import func
+from sqlalchemy import select, func
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -15,85 +14,81 @@ from app.models.expense import Expense
 from app.models.payment import Payment
 from app.models.party import Party
 from app.models.product import Product
-from app.schemas.reports import ReportsResponse, ReportsSummary, ReportsQuickView
 
-router = APIRouter(prefix="/reports", tags=["Reports"])
-
-
-def _sum(db: Session, model, date_field, amount_field, cid, start, end, extra_filter=None):
-    q = db.query(func.coalesce(func.sum(amount_field), 0)).filter(
-        model.company_id == cid, date_field >= start, date_field <= end, model.status != "draft"
-    )
-    if extra_filter is not None:
-        q = q.filter(extra_filter)
-    return Decimal(q.scalar() or 0)
+router = APIRouter(prefix="/reports", tags=["Reports (SCR-013)"])
 
 
-@router.get("", response_model=ReportsResponse)
-def get_reports(
-    date_from: Optional[date] = Query(None),
-    date_to: Optional[date] = Query(None),
+@router.get("/overview")
+def get_reports_overview(
+    from_date: Optional[date] = Query(default=None),
+    to_date: Optional[date] = Query(default=None),
     db: Session = Depends(get_db),
     company: Company = Depends(get_current_company),
 ):
     today = date.today()
-    date_from = date_from or today.replace(day=1)
-    date_to = date_to or today
-    cid = company.id
+    start = from_date or today.replace(day=1)
+    end = to_date or today
 
-    total_sales = _sum(db, SalesBill, SalesBill.bill_date, SalesBill.grand_total, cid, date_from, date_to)
-    total_purchase = _sum(db, PurchaseBill, PurchaseBill.bill_date, PurchaseBill.grand_total, cid, date_from, date_to)
-    total_expense = _sum(db, Expense, Expense.expense_date, Expense.amount, cid, date_from, date_to)
-    total_payment = _sum(db, Payment, Payment.payment_date, Payment.amount, cid, date_from, date_to)
-    total_profit = total_sales - total_purchase
-    net_profit = total_sales - total_purchase - total_expense
+    total_sales, sales_bills_cnt = db.execute(
+        select(func.coalesce(func.sum(SalesBill.total_amount), 0), func.count(SalesBill.id))
+        .where(SalesBill.company_id == company.id, SalesBill.bill_date.between(start, end), SalesBill.is_draft.is_(False))
+    ).one()
 
-    # weekly buckets between date_from..date_to for the sales-vs-purchase line
-    svp = []
-    span_days = max((date_to - date_from).days, 1)
-    step = max(span_days // 5, 1)
-    cursor = date_from
-    while cursor <= date_to:
-        bucket_end = min(cursor + timedelta(days=step - 1), date_to)
-        s = _sum(db, SalesBill, SalesBill.bill_date, SalesBill.grand_total, cid, cursor, bucket_end)
-        p = _sum(db, PurchaseBill, PurchaseBill.bill_date, PurchaseBill.grand_total, cid, cursor, bucket_end)
-        svp.append({"date": bucket_end.strftime("%d/%m"), "sales": float(s), "purchase": float(p)})
-        cursor = bucket_end + timedelta(days=1)
+    total_purchase, purchase_bills_cnt = db.execute(
+        select(func.coalesce(func.sum(PurchaseBill.total_amount), 0), func.count(PurchaseBill.id))
+        .where(PurchaseBill.company_id == company.id, PurchaseBill.bill_date.between(start, end), PurchaseBill.is_draft.is_(False))
+    ).one()
 
-    # expense breakup by type (operational / capital / personal)
-    expense_rows = (
-        db.query(Expense.expense_type, func.coalesce(func.sum(Expense.amount), 0))
-        .filter(Expense.company_id == cid, Expense.expense_date >= date_from, Expense.expense_date <= date_to, Expense.status != "draft")
-        .group_by(Expense.expense_type)
-        .all()
-    )
-    type_labels = {"operational": "ऑपरेशनल खर्च", "capital": "पूंजीगत खर्च", "personal": "व्यक्तिगत निकासी"}
-    expense_total = sum(float(v) for _, v in expense_rows) or 1
-    expense_breakup = [
-        {"name": type_labels.get(t, t), "value": round(float(v) / expense_total * 100, 1)} for t, v in expense_rows
-    ]
+    total_payment = db.execute(
+        select(func.coalesce(func.sum(Payment.amount), 0))
+        .where(Payment.company_id == company.id, Payment.payment_date.between(start, end), Payment.is_draft.is_(False))
+    ).scalar_one()
 
-    net_profit_trend = [
-        {"label": "कुल बिक्री", "value": float(total_sales)},
-        {"label": "कुल खर्च", "value": float(total_expense)},
-        {"label": "शुद्ध लाभ", "value": float(net_profit)},
-    ]
+    total_expense = db.execute(
+        select(func.coalesce(func.sum(Expense.amount), 0))
+        .where(
+            Expense.company_id == company.id,
+            Expense.expense_date.between(start, end),
+            Expense.expense_type == "operational",
+            Expense.is_draft.is_(False),
+        )
+    ).scalar_one()
 
-    quick_view = ReportsQuickView(
-        sales_bills=db.query(func.count(SalesBill.id)).filter(SalesBill.company_id == cid, SalesBill.status != "draft").scalar() or 0,
-        purchase_bills=db.query(func.count(PurchaseBill.id)).filter(PurchaseBill.company_id == cid, PurchaseBill.status != "draft").scalar() or 0,
-        customers=db.query(func.count(Party.id)).filter(Party.company_id == cid, Party.party_type == "customer").scalar() or 0,
-        suppliers=db.query(func.count(Party.id)).filter(Party.company_id == cid, Party.party_type == "supplier").scalar() or 0,
-        products=db.query(func.count(Product.id)).filter(Product.company_id == cid).scalar() or 0,
-    )
+    # Expense category breakup for PieChart
+    exp_rows = db.execute(
+        select(Expense.category, func.sum(Expense.amount))
+        .where(Expense.company_id == company.id, Expense.expense_date.between(start, end), Expense.is_draft.is_(False))
+        .group_by(Expense.category)
+    ).all()
 
-    return ReportsResponse(
-        summary=ReportsSummary(
-            total_sales=total_sales, total_purchase=total_purchase, total_profit=total_profit,
-            total_payment=total_payment, total_expense=total_expense, net_profit=net_profit,
-        ),
-        sales_vs_purchase=svp,
-        expense_breakup=expense_breakup,
-        net_profit_trend=net_profit_trend,
-        quick_view=quick_view,
-    )
+    gross_profit = total_sales - total_purchase
+    net_profit = gross_profit - total_expense
+
+    customers_cnt = db.execute(
+        select(func.count(Party.id)).where(Party.company_id == company.id, Party.party_type == "ग्राहक")
+    ).scalar_one()
+    suppliers_cnt = db.execute(
+        select(func.count(Party.id)).where(Party.company_id == company.id, Party.party_type == "सप्लायर")
+    ).scalar_one()
+    products_cnt = db.execute(
+        select(func.count(Product.id)).where(Product.company_id == company.id)
+    ).scalar_one()
+
+    return {
+        "summary": {
+            "total_sales": total_sales,
+            "total_purchase": total_purchase,
+            "total_profit": gross_profit,
+            "total_payment": total_payment,
+            "total_expense": total_expense,
+            "net_profit": net_profit,
+        },
+        "expense_breakup": [{"name": cat, "amount": amt} for cat, amt in exp_rows],
+        "quick_view_summary": {
+            "sales_bills": sales_bills_cnt,
+            "purchase_bills": purchase_bills_cnt,
+            "customers": customers_cnt,
+            "suppliers": suppliers_cnt,
+            "products": products_cnt,
+        },
+    }
