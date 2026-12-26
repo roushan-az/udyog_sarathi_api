@@ -1,7 +1,7 @@
 from sqlalchemy import String, ForeignKey
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.core.database import Base
+from app.db.database import Base
 from app.models.mixins import PKMixin, TimestampMixin
 
 

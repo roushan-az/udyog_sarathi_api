@@ -5,7 +5,7 @@ from typing import Optional
 from sqlalchemy import String, Date, Numeric, Boolean, ForeignKey
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.core.database import Base
+from app.db.database import Base
 from app.models.mixins import PKMixin, TimestampMixin
 
 
