@@ -6,9 +6,8 @@ Usage:
     .venv/bin/python -m app.seed
 """
 from datetime import date, timedelta
-from decimal import Decimal
 
-from app.core.database import SessionLocal
+from app.db.database import SessionLocal
 from app.core.security import hash_password
 from app.models.company import Company
 from app.models.user import User

@@ -10,7 +10,7 @@ from fastapi.exceptions import RequestValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import settings
-from app.core.database import init_db
+from app.db.database import init_db
 from app.routers import (
     auth, company, accounts, products, parties,
     sales_bills, purchase_bills, expenses, receipts, payments,

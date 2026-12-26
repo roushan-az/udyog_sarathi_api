@@ -1,9 +1,9 @@
 from typing import Optional
 
-from sqlalchemy import String, Boolean, Integer, ForeignKey
+from sqlalchemy import String, Boolean, ForeignKey
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.core.database import Base
+from app.db.database import Base
 from app.models.mixins import PKMixin, TimestampMixin
 
 

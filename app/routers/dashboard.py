@@ -1,10 +1,10 @@
-from datetime import date, timedelta
+from datetime import date
 from decimal import Decimal
 from fastapi import APIRouter, Depends
 from sqlalchemy import select, func
 from sqlalchemy.orm import Session
 
-from app.core.database import get_db
+from app.db.database import get_db
 from app.core.deps import get_current_company
 from app.models.company import Company
 from app.models.purchase_bill import PurchaseBill
